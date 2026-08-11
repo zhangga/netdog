@@ -6,7 +6,7 @@ use std::{
 
 use netdog::storage::{
     EventRecord, InterfaceSampleRecord, ProbeSample, SampleOutcome, SessionMetadata, SessionReader,
-    SessionStore,
+    SessionStore, append_session_events,
 };
 use rusqlite::Connection;
 
@@ -94,6 +94,42 @@ fn route_interface_samples_are_preserved_in_the_session() {
     assert_eq!(samples[0].name, "Ethernet");
     assert_eq!(samples[0].rx_bytes, 100);
     assert_eq!(samples[0].tx_discards, 4);
+
+    drop(reader);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn completed_session_accepts_buffered_game_log_telemetry_before_reporting() {
+    let path = temp_ndog_path();
+    let mut store = SessionStore::create(
+        &path,
+        SessionMetadata {
+            session_id: "game-log-session".to_owned(),
+            started_at_utc_ms: 1_700_000_000_000,
+            probe_target: "118.196.51.97".to_owned(),
+            parent_pid: None,
+        },
+    )
+    .unwrap();
+    store.finish(1_700_000_002_000).unwrap();
+    drop(store);
+
+    append_session_events(
+        &path,
+        &[EventRecord {
+            elapsed_ms: 1_000,
+            observed_at_utc_ms: 1_700_000_001_000,
+            kind: "game_reported_ping".to_owned(),
+            details_json: r#"{"rtt_ms":28}"#.to_owned(),
+        }],
+    )
+    .unwrap();
+
+    let reader = SessionReader::open(&path).unwrap();
+    assert!(reader.events().unwrap().iter().any(|event| {
+        event.kind == "game_reported_ping" && event.details_json == r#"{"rtt_ms":28}"#
+    }));
 
     drop(reader);
     fs::remove_file(path).unwrap();

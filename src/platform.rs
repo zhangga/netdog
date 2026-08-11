@@ -1,7 +1,12 @@
 //! Small, read-only operating-system probes used by the NetDog agent.
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+
+use crate::launcher::GameProcess;
 
 /// An error returned while reading operating-system state.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,10 +82,24 @@ pub fn local_udp_endpoints(pid: u32) -> PlatformResult<Vec<SocketAddr>> {
     implementation::local_udp_endpoints(pid)
 }
 
+/// Returns the process IDs and executable names visible to the current user.
+pub fn running_processes() -> PlatformResult<Vec<GameProcess>> {
+    implementation::running_processes()
+}
+
 /// Returns a snapshot of the interface selected by the routing table for `destination`.
 ///
 /// The full socket address is retained so a scoped IPv6 destination can select the correct
 /// interface.
 pub fn route_interface_snapshot(destination: SocketAddr) -> PlatformResult<RouteInterfaceSnapshot> {
     implementation::route_interface_snapshot(destination)
+}
+
+/// Sends one operating-system ICMP echo request without using a raw socket.
+///
+/// `Ok(None)` means the destination did not return a successful echo response before the
+/// deadline. This can mean packet loss or ICMP filtering and must not be presented as game-UDP
+/// packet loss.
+pub fn icmp_echo(destination: IpAddr, timeout: Duration) -> PlatformResult<Option<Duration>> {
+    implementation::icmp_echo(destination, timeout)
 }

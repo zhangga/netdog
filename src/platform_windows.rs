@@ -1,15 +1,19 @@
 #![allow(unsafe_code)]
 
+use std::collections::HashSet;
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::ptr;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
-    GetLastError, HANDLE, NO_ERROR, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    ERROR_NOT_SUPPORTED, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, NO_ERROR,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetBestInterfaceEx, GetExtendedUdpTable, GetIfEntry2, MIB_IF_ROW2, MIB_UDP6ROW_OWNER_PID,
+    GetBestInterfaceEx, GetExtendedUdpTable, GetIfEntry2, ICMP_ECHO_REPLY, IP_SUCCESS,
+    IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, MIB_IF_ROW2, MIB_UDP6ROW_OWNER_PID,
     MIB_UDPROW_OWNER_PID, UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -17,22 +21,194 @@ use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR, SOCKADDR_IN,
     SOCKADDR_IN6, SOCKADDR_IN6_0,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+};
 
 use super::{PlatformError, PlatformResult, RouteInterfaceSnapshot};
+use crate::launcher::GameProcess;
 
 struct OwnedHandle(HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        // SAFETY: `OwnedHandle` is constructed only from a successful `OpenProcess` call and
-        // owns that handle exactly once.
+        // SAFETY: `OwnedHandle` is constructed only from a valid Win32 handle and owns it once.
         unsafe {
             CloseHandle(self.0);
         }
     }
+}
+
+struct OwnedIcmpHandle(HANDLE);
+
+impl Drop for OwnedIcmpHandle {
+    fn drop(&mut self) {
+        // SAFETY: This value owns a valid handle returned by `IcmpCreateFile` exactly once.
+        unsafe {
+            IcmpCloseHandle(self.0);
+        }
+    }
+}
+
+#[repr(align(8))]
+struct IcmpReplyBuffer([u8; 128]);
+
+pub(super) fn icmp_echo(
+    destination: IpAddr,
+    timeout: Duration,
+) -> PlatformResult<Option<Duration>> {
+    let IpAddr::V4(destination) = destination else {
+        return Err(PlatformError::Unsupported("IPv6 ICMP echo"));
+    };
+    // SAFETY: The API has no pointer arguments and the returned handle is validated immediately.
+    let handle = unsafe { IcmpCreateFile() };
+    if handle == INVALID_HANDLE_VALUE {
+        // SAFETY: Called immediately after the ICMP handle API reported failure.
+        let code = unsafe { GetLastError() };
+        return Err(PlatformError::Os {
+            operation: "IcmpCreateFile",
+            code,
+        });
+    }
+    let handle = OwnedIcmpHandle(handle);
+    let request = [0x4e_u8; 32];
+    let mut reply_buffer = IcmpReplyBuffer([0; 128]);
+    let timeout_ms = timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
+    // SAFETY: The handle is valid; request and reply buffers remain live for the synchronous call;
+    // their declared lengths match the provided sizes, and the reply buffer is suitably aligned.
+    let reply_count = unsafe {
+        IcmpSendEcho(
+            handle.0,
+            u32::from_ne_bytes(destination.octets()),
+            request.as_ptr().cast(),
+            request.len() as u16,
+            ptr::null(),
+            reply_buffer.0.as_mut_ptr().cast(),
+            reply_buffer.0.len() as u32,
+            timeout_ms,
+        )
+    };
+    if reply_count == 0 {
+        // IP Helper uses the 11000-range IP status values for normal no-reply/unreachable results.
+        // Other codes represent an API failure rather than a network measurement.
+        // SAFETY: Called immediately after `IcmpSendEcho` returned zero.
+        let code = unsafe { GetLastError() };
+        return if (11_000..=11_050).contains(&code) {
+            Ok(None)
+        } else {
+            Err(PlatformError::Os {
+                operation: "IcmpSendEcho",
+                code,
+            })
+        };
+    }
+
+    // SAFETY: A nonzero reply count guarantees a complete ICMP_ECHO_REPLY at the start of the
+    // aligned reply buffer. Reading a copy avoids retaining Windows-owned interior pointers.
+    let reply = unsafe { (reply_buffer.0.as_ptr().cast::<ICMP_ECHO_REPLY>()).read() };
+    if reply.Status == IP_SUCCESS {
+        Ok(Some(Duration::from_millis(reply.RoundTripTime.into())))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn running_processes() -> PlatformResult<Vec<GameProcess>> {
+    let visible_processes = visible_process_ids()?;
+    // SAFETY: No pointer arguments are involved. The returned handle is validated before use.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        // SAFETY: Called immediately after the snapshot API reported failure.
+        let code = unsafe { GetLastError() };
+        return Err(PlatformError::Os {
+            operation: "CreateToolhelp32Snapshot",
+            code,
+        });
+    }
+    let snapshot = OwnedHandle(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..PROCESSENTRY32W::default()
+    };
+    // SAFETY: `entry` is writable, correctly sized, and the snapshot handle remains valid.
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+        // SAFETY: Called immediately after process enumeration reported failure.
+        let code = unsafe { GetLastError() };
+        return if code == ERROR_NO_MORE_FILES {
+            Ok(Vec::new())
+        } else {
+            Err(PlatformError::Os {
+                operation: "Process32FirstW",
+                code,
+            })
+        };
+    }
+
+    let mut processes = Vec::new();
+    loop {
+        processes.push(GameProcess {
+            pid: entry.th32ProcessID,
+            executable: utf16_field(&entry.szExeFile),
+            has_visible_window: visible_processes.contains(&entry.th32ProcessID),
+        });
+        // SAFETY: `entry` remains writable and the snapshot handle remains valid.
+        if unsafe { Process32NextW(snapshot.0, &mut entry) } != 0 {
+            continue;
+        }
+        // SAFETY: Called immediately after process enumeration reported failure/end-of-list.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_NO_MORE_FILES {
+            break;
+        }
+        return Err(PlatformError::Os {
+            operation: "Process32NextW",
+            code,
+        });
+    }
+    processes.sort_unstable_by_key(|process| process.pid);
+    Ok(processes)
+}
+
+fn visible_process_ids() -> PlatformResult<HashSet<u32>> {
+    let mut process_ids = HashSet::new();
+    // SAFETY: The callback runs synchronously. `process_ids` remains alive and exclusively borrowed
+    // for the full call, and the callback always continues enumeration.
+    if unsafe {
+        EnumWindows(
+            Some(collect_visible_window_process),
+            &mut process_ids as *mut HashSet<u32> as LPARAM,
+        )
+    } == 0
+    {
+        // SAFETY: Called immediately after `EnumWindows` reported failure.
+        let code = unsafe { GetLastError() };
+        return Err(PlatformError::Os {
+            operation: "EnumWindows",
+            code,
+        });
+    }
+    Ok(process_ids)
+}
+
+unsafe extern "system" fn collect_visible_window_process(hwnd: HWND, context: LPARAM) -> i32 {
+    // SAFETY: `context` is the live HashSet pointer supplied by `visible_process_ids`; Win32 owns
+    // `hwnd` for the duration of this synchronous callback.
+    unsafe {
+        if IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, GW_OWNER).is_null() {
+            let mut process_id = 0_u32;
+            GetWindowThreadProcessId(hwnd, &mut process_id);
+            if process_id != 0 {
+                (*(context as *mut HashSet<u32>)).insert(process_id);
+            }
+        }
+    }
+    1
 }
 
 pub(super) fn is_process_alive(pid: u32) -> PlatformResult<bool> {

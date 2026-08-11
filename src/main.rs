@@ -89,6 +89,15 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_none() {
+        return match netdog::gui::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("netdog: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -141,6 +150,7 @@ fn run(cli: Cli) -> io::Result<()> {
             let result = record_session_until(
                 RecordConfig {
                     target,
+                    game_endpoint: None,
                     output,
                     parent_pid,
                     duration: duration_secs.map(Duration::from_secs),

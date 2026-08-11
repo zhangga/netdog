@@ -124,6 +124,71 @@ fn report_does_not_call_an_unmeasured_session_zero_loss() {
 }
 
 #[test]
+fn client_only_report_names_icmp_metrics_and_their_limitations() {
+    let database = temp_path("ndog");
+    let html = temp_path("html");
+    let mut store = SessionStore::create(
+        &database,
+        SessionMetadata {
+            session_id: "icmp-session".to_owned(),
+            started_at_utc_ms: 1_700_000_000_000,
+            probe_target: "118.196.51.97".to_owned(),
+            parent_pid: None,
+        },
+    )
+    .unwrap();
+    store
+        .record_probe(sample(1, SampleOutcome::Reply, Some(28_000)))
+        .unwrap();
+    store
+        .record_event(EventRecord {
+            elapsed_ms: 0,
+            observed_at_utc_ms: 1_700_000_000_000,
+            kind: "session_started".to_owned(),
+            details_json: concat!(
+                "{\"measurement_kind\":\"icmp_echo\",",
+                "\"interval_ms\":1000,\"timeout_ms\":1000}"
+            )
+            .to_owned(),
+        })
+        .unwrap();
+    store
+        .record_event(EventRecord {
+            elapsed_ms: 1_000,
+            observed_at_utc_ms: 1_700_000_001_000,
+            kind: "game_reported_ping".to_owned(),
+            details_json: r#"{"rtt_ms":28}"#.to_owned(),
+        })
+        .unwrap();
+    store
+        .record_event(EventRecord {
+            elapsed_ms: 1_100,
+            observed_at_utc_ms: 1_700_000_001_100,
+            kind: "game_network_warning".to_owned(),
+            details_json: r#"{"code":"saved_move_limit"}"#.to_owned(),
+        })
+        .unwrap();
+    store.finish(1_700_000_001_000).unwrap();
+    drop(store);
+
+    write_html_report(&database, &html).unwrap();
+    let rendered = fs::read_to_string(&html).unwrap();
+
+    assert!(rendered.contains("Method ICMP Echo"));
+    assert!(rendered.contains("ICMP loss"));
+    assert!(rendered.contains("ICMP echo samples"));
+    assert!(rendered.contains("Game-reported ping"));
+    assert!(rendered.contains("28.0 ms"));
+    assert!(rendered.contains("Game network warnings"));
+    assert!(rendered.contains("saved_move_limit"));
+    assert!(rendered.contains("does not equal UE game-UDP packet loss"));
+    assert!(!rendered.contains("Target 118.196.51.97:39090"));
+
+    fs::remove_file(database).unwrap();
+    fs::remove_file(html).unwrap();
+}
+
+#[test]
 fn report_refuses_to_overwrite_its_ndog_input() {
     let database = temp_path("ndog");
     let mut store = SessionStore::create(

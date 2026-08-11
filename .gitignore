@@ -4,4 +4,4 @@
 *.ndog-shm
 .idea/
 .vscode/
-
+.playwright-cli/

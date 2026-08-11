@@ -9,6 +9,7 @@ use std::{
 
 use crate::{
     health::{HealthConfig, HealthEvent, HealthSample, HealthStateMachine},
+    icmp::{IcmpSessionConfig, run_icmp_session},
     network::{ProbeConfig, ProbeObservation, ProbeOutcome, run_probe_session},
     platform,
     storage::{
@@ -20,6 +21,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct RecordConfig {
     pub target: Endpoint,
+    pub game_endpoint: Option<Endpoint>,
     pub output: PathBuf,
     pub parent_pid: Option<u32>,
     pub duration: Option<Duration>,
@@ -33,6 +35,21 @@ pub struct RecordResult {
     pub session_id: String,
     pub output: PathBuf,
     pub ended_at_utc_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MeasurementKind {
+    UdpProbe,
+    IcmpEcho,
+}
+
+impl MeasurementKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UdpProbe => "udp_probe",
+            Self::IcmpEcho => "icmp_echo",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -95,9 +112,56 @@ pub fn record_session(config: RecordConfig) -> Result<RecordResult, RecordError>
 
 pub fn record_session_until<Cancel>(
     config: RecordConfig,
+    should_cancel: Cancel,
+) -> Result<RecordResult, RecordError>
+where
+    Cancel: FnMut() -> bool,
+{
+    record_session_until_with_progress(config, |_| {}, should_cancel)
+}
+
+pub fn record_session_until_with_progress<Progress, Cancel>(
+    config: RecordConfig,
+    report_progress: Progress,
+    should_cancel: Cancel,
+) -> Result<RecordResult, RecordError>
+where
+    Progress: FnMut(ProbeObservation),
+    Cancel: FnMut() -> bool,
+{
+    record_session_impl(
+        config,
+        MeasurementKind::UdpProbe,
+        report_progress,
+        should_cancel,
+    )
+}
+
+pub fn record_icmp_session_until_with_progress<Progress, Cancel>(
+    config: RecordConfig,
+    report_progress: Progress,
+    should_cancel: Cancel,
+) -> Result<RecordResult, RecordError>
+where
+    Progress: FnMut(ProbeObservation),
+    Cancel: FnMut() -> bool,
+{
+    record_session_impl(
+        config,
+        MeasurementKind::IcmpEcho,
+        report_progress,
+        should_cancel,
+    )
+}
+
+fn record_session_impl<Progress, Cancel>(
+    config: RecordConfig,
+    measurement_kind: MeasurementKind,
+    mut report_progress: Progress,
     mut should_cancel: Cancel,
 ) -> Result<RecordResult, RecordError>
 where
+    Progress: FnMut(ProbeObservation),
     Cancel: FnMut() -> bool,
 {
     validate(&config)?;
@@ -125,7 +189,10 @@ where
         SessionMetadata {
             session_id: session_id.clone(),
             started_at_utc_ms,
-            probe_target: config.target.to_string(),
+            probe_target: match measurement_kind {
+                MeasurementKind::UdpProbe => config.target.to_string(),
+                MeasurementKind::IcmpEcho => config.target.ip().to_string(),
+            },
             parent_pid: config.parent_pid,
         },
     )?;
@@ -135,15 +202,28 @@ where
         kind: "session_started".to_owned(),
         details_json: format!(
             concat!(
-                "{{\"tool_version\":\"{}\",\"interval_ms\":{},",
+                "{{\"tool_version\":\"{}\",\"measurement_kind\":\"{}\",",
+                "\"interval_ms\":{},",
                 "\"timeout_ms\":{},\"high_latency_threshold_ms\":{}}}"
             ),
             env!("CARGO_PKG_VERSION"),
+            measurement_kind.as_str(),
             duration_millis(config.interval),
             duration_millis(config.timeout),
             duration_millis(config.high_latency_threshold),
         ),
     })?;
+    if let Some(game_endpoint) = config.game_endpoint {
+        store.record_event(EventRecord {
+            elapsed_ms: 0,
+            observed_at_utc_ms: started_at_utc_ms,
+            kind: "game_endpoint_detected".to_owned(),
+            details_json: format!(
+                "{{\"endpoint\":\"{}\"}}",
+                escape_json(&game_endpoint.to_string())
+            ),
+        })?;
+    }
 
     let deadline = config.duration.map(|duration| started + duration);
     let parent_exited = Cell::new(false);
@@ -177,14 +257,10 @@ where
 
         let base = sequence_base;
         let observed_max_sequence = Cell::new(0_u64);
-        let run_result = run_probe_session(
-            config.target,
-            ProbeConfig {
-                count: u64::MAX - base,
-                interval: config.interval,
-                timeout: config.timeout,
-                cookie_refresh_interval: Duration::from_secs(20),
-            },
+        let run_result = run_measurement_session(
+            measurement_kind,
+            &config,
+            u64::MAX - base,
             |observation| {
                 observed_max_sequence.set(observed_max_sequence.get().max(observation.sequence));
                 if storage_error.borrow().is_some() {
@@ -202,6 +278,8 @@ where
                     observation,
                 ) {
                     *storage_error.borrow_mut() = Some(error.to_string());
+                } else {
+                    report_progress(observation);
                 }
             },
             || {
@@ -288,6 +366,44 @@ where
         output: config.output,
         ended_at_utc_ms,
     })
+}
+
+fn run_measurement_session<Observe, Stop>(
+    measurement_kind: MeasurementKind,
+    config: &RecordConfig,
+    count: u64,
+    observe: Observe,
+    should_stop: Stop,
+) -> Result<(), RecordError>
+where
+    Observe: FnMut(ProbeObservation),
+    Stop: FnMut() -> bool,
+{
+    match measurement_kind {
+        MeasurementKind::UdpProbe => {
+            run_probe_session(
+                config.target,
+                ProbeConfig {
+                    count,
+                    interval: config.interval,
+                    timeout: config.timeout,
+                    cookie_refresh_interval: Duration::from_secs(20),
+                },
+                observe,
+                should_stop,
+            )?;
+        }
+        MeasurementKind::IcmpEcho => run_icmp_session(
+            config.target.ip(),
+            IcmpSessionConfig {
+                interval: config.interval,
+                timeout: config.timeout,
+            },
+            observe,
+            should_stop,
+        )?,
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

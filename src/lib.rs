@@ -2,7 +2,10 @@
 #![deny(unsafe_code)]
 
 pub mod cookie;
+pub mod gui;
 pub mod health;
+pub mod icmp;
+pub mod launcher;
 pub mod measurement;
 pub mod network;
 pub mod platform;

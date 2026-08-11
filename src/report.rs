@@ -50,6 +50,27 @@ pub fn write_html_report(
     let samples = reader.probe_samples()?;
     let events = reader.events()?;
     let interface_samples = reader.interface_samples()?;
+    let is_icmp = events.iter().any(|event| {
+        event.kind == "session_started"
+            && event
+                .details_json
+                .contains(r#""measurement_kind":"icmp_echo""#)
+    });
+    let (method_label, loss_label, sample_heading, measurement_note) = if is_icmp {
+        (
+            "ICMP Echo",
+            "ICMP loss",
+            "ICMP echo samples",
+            "ICMP echo is measured entirely from the client and does not require NetDog on the DS. ICMP filtering and prioritization can differ from the game path, so ICMP loss does not equal UE game-UDP packet loss.",
+        )
+    } else {
+        (
+            "NetDog UDP Probe",
+            "Probe loss",
+            "Probe samples",
+            "Probe loss measures NetDog round trips, not UE game-packet loss.",
+        )
+    };
     let loss_count = summary.timeout_count + summary.late_count;
     let loss_display = if summary.sample_count == 0 {
         "N/A".to_owned()
@@ -63,6 +84,19 @@ pub fn write_html_report(
         || "N/A".to_owned(),
         |value| format!("{:.1} ms", value as f64 / 1_000.0),
     );
+    let game_ping_values: Vec<u64> = events.iter().filter_map(game_reported_ping_ms).collect();
+    let game_ping_display = if game_ping_values.is_empty() {
+        "N/A".to_owned()
+    } else {
+        format!(
+            "{:.1} ms",
+            game_ping_values.iter().sum::<u64>() as f64 / game_ping_values.len() as f64
+        )
+    };
+    let game_warning_count = events
+        .iter()
+        .filter(|event| event.kind == "game_network_warning")
+        .count();
 
     let mut html = String::with_capacity(32_768);
     write!(
@@ -79,21 +113,28 @@ table{{width:100%;border-collapse:collapse}}th,td{{padding:9px 10px;border-botto
 th{{color:var(--muted);font-weight:600}}code{{white-space:pre-wrap;word-break:break-word;color:#c9d6f2}}svg{{width:100%;height:auto;display:block}}
 .reply{{color:var(--good)}}.timeout,.late{{color:var(--bad)}}.incomplete{{color:var(--muted)}}
 </style></head><body><main><h1>NetDog Network Report</h1>
-<div class="muted">Session {} · Target {}</div>
+<div class="muted">Session {} · Target {} · Method {}</div>
 <div class="grid">
 <div class="card"><div class="muted">Status</div><div class="value">{}</div></div>
 <div class="card"><div class="muted">Samples</div><div class="value">{}</div></div>
-<div class="card"><div class="muted">Probe loss</div><div class="value">{}</div></div>
+<div class="card"><div class="muted">{}</div><div class="value">{}</div></div>
 <div class="card"><div class="muted">Mean RTT</div><div class="value">{}</div></div>
+<div class="card"><div class="muted">Game-reported ping</div><div class="value">{}</div><div class="muted">{} log samples</div></div>
+<div class="card"><div class="muted">Game network warnings</div><div class="value">{}</div></div>
 <div class="card"><div class="muted">Incomplete at stop</div><div class="value">{}</div></div>
 <div class="card"><div class="muted">Events</div><div class="value">{}</div></div>
 </div>"#,
         escape_html(&summary.session_id),
         escape_html(&summary.probe_target),
+        method_label,
         escape_html(&summary.status),
         summary.sample_count,
+        loss_label,
         loss_display,
         mean_rtt,
+        game_ping_display,
+        game_ping_values.len(),
+        game_warning_count,
         summary.incomplete_count,
         summary.event_count,
     )
@@ -163,7 +204,11 @@ th{{color:var(--muted);font-weight:600}}code{{white-space:pre-wrap;word-break:br
     }
     html.push_str("</tbody></table></div>");
 
-    html.push_str("<h2>Probe samples</h2><div class=\"panel\"><table><thead><tr><th>Sequence</th><th>Elapsed</th><th>Outcome</th><th>RTT</th></tr></thead><tbody>");
+    write!(
+        html,
+        "<h2>{sample_heading}</h2><div class=\"panel\"><table><thead><tr><th>Sequence</th><th>Elapsed</th><th>Outcome</th><th>RTT</th></tr></thead><tbody>"
+    )
+    .expect("writing to String cannot fail");
     for sample in samples.iter().rev().take(200).rev() {
         let outcome = match sample.outcome {
             SampleOutcome::Reply => "reply",
@@ -186,7 +231,11 @@ th{{color:var(--muted);font-weight:600}}code{{white-space:pre-wrap;word-break:br
         )
         .expect("writing to String cannot fail");
     }
-    html.push_str("</tbody></table></div><p class=\"muted\">Probe loss measures NetDog round trips, not UE game-packet loss.</p></main></body></html>");
+    write!(
+        html,
+        "</tbody></table></div><p class=\"muted\">{measurement_note}</p></main></body></html>"
+    )
+    .expect("writing to String cannot fail");
     fs::write(output_path, html)?;
     Ok(())
 }
@@ -229,6 +278,18 @@ fn append_event_row(html: &mut String, event: &EventRecord) {
         escape_html(&event.details_json),
     )
     .expect("writing to String cannot fail");
+}
+
+fn game_reported_ping_ms(event: &EventRecord) -> Option<u64> {
+    if event.kind != "game_reported_ping" {
+        return None;
+    }
+    event
+        .details_json
+        .strip_prefix(r#"{"rtt_ms":"#)?
+        .strip_suffix('}')?
+        .parse()
+        .ok()
 }
 
 fn escape_html(value: &str) -> String {

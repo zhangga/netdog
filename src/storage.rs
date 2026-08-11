@@ -105,6 +105,41 @@ pub struct SessionStore {
     session_id: String,
 }
 
+/// Appends telemetry that was buffered by the launcher while the recorder owned the live writer.
+///
+/// The launcher calls this only after normal session finalization and before generating the HTML
+/// report, keeping the recording hot path single-writer.
+pub fn append_session_events(path: impl AsRef<Path>, events: &[EventRecord]) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut connection = Connection::open(path)?;
+    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2000;")?;
+    let session_id: String = connection.query_row(
+        "SELECT session_id FROM sessions ORDER BY started_at_utc_ms DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let transaction = connection.transaction()?;
+    {
+        let mut statement = transaction.prepare(
+            "INSERT INTO events(
+                session_id, elapsed_ms, observed_at_utc_ms, kind, details_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for event in events {
+            statement.execute(params![
+                session_id,
+                event.elapsed_ms as i64,
+                event.observed_at_utc_ms,
+                event.kind,
+                event.details_json,
+            ])?;
+        }
+    }
+    transaction.commit()
+}
+
 impl SessionStore {
     pub fn create(path: impl AsRef<Path>, metadata: SessionMetadata) -> Result<Self> {
         let connection = Connection::open(path)?;
