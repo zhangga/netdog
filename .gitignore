@@ -1,0 +1,7 @@
+/target/
+*.ndog
+*.ndog-wal
+*.ndog-shm
+.idea/
+.vscode/
+
