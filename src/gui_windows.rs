@@ -1,5 +1,8 @@
 #![allow(unsafe_code)]
 
+#[path = "ds_framerate_webview.rs"]
+mod ds_framerate_webview;
+
 use std::{
     env, fs, io,
     path::PathBuf,
@@ -14,38 +17,54 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, UpdateWindow},
-    System::{Console::FreeConsole, LibraryLoader::GetModuleHandleW},
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontW,
+        DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DeleteObject, FF_DONTCARE, FW_SEMIBOLD,
+        GetStockObject, GetSysColor, GetSysColorBrush, HDC, HFONT, OUT_DEFAULT_PRECIS, SetBkColor,
+        SetTextColor, UpdateWindow,
+    },
+    System::{
+        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        Console::FreeConsole,
+        LibraryLoader::GetModuleHandleW,
+    },
     UI::{
         Input::KeyboardAndMouse::EnableWindow,
         WindowsAndMessaging::{
-            BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CW_USEDEFAULT, CreateWindowExW,
-            DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-            GetWindowLongPtrW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MB_ICONERROR, MB_OK, MSG,
-            MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW,
-            SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP,
-            WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CHILD,
-            WS_DISABLED, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+            BN_CLICKED, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CW_USEDEFAULT,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+            GetClientRect, GetMessageW, GetWindowLongPtrW, HMENU, IDC_ARROW, IDYES, KillTimer,
+            LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+            MB_YESNO, MSG, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW,
+            SW_SHOW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+            TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
+            WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_DISABLED,
+            WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
         },
     },
 };
 
 use crate::{
+    ds_framerate::{configured_panel_url, panel_url, should_monitor_map},
     launcher::{
         GameLogEvent, GameLogTail, GameProcess, GameSessionInfo, LauncherPaths, LiveProbeMetrics,
         find_game_process, format_game_reported_ping, format_live_probe_metrics, game_log_path,
     },
+    local_data::{delete_monitoring_data, monitoring_data_exists},
     platform,
     recorder::{RecordConfig, record_icmp_session_until_with_progress},
     report::write_html_report,
     storage::{EventRecord, append_session_events},
 };
 
+use self::ds_framerate_webview::DsFramerateWebView;
+
 const WINDOW_CLASS: &str = "NetDogLauncherWindow";
-const WINDOW_TITLE: &str = "NetDog 游戏网络记录";
+const WINDOW_TITLE: &str = "NetDog 网络质量监控";
 const START_BUTTON_ID: usize = 1001;
 const OPEN_BUTTON_ID: usize = 1002;
+const DELETE_BUTTON_ID: usize = 1003;
 const POLL_TIMER_ID: usize = 1;
 const RECORD_DONE_MESSAGE: u32 = WM_APP + 1;
 const LIVE_METRICS_MESSAGE: u32 = WM_APP + 2;
@@ -60,10 +79,20 @@ struct WorkerCompletion {
 
 struct GuiState {
     hwnd: HWND,
+    title_label: HWND,
+    subtitle_label: HWND,
+    status_group: HWND,
     status_label: HWND,
+    metrics_group: HWND,
     metrics_label: HWND,
+    chart_title_label: HWND,
+    chart_hint_label: HWND,
+    storage_label: HWND,
     start_button: HWND,
     open_button: HWND,
+    delete_button: HWND,
+    title_font: HFONT,
+    section_font: HFONT,
     base_dir: PathBuf,
     local_app_data: PathBuf,
     game_log_override: Option<PathBuf>,
@@ -78,6 +107,8 @@ struct GuiState {
     active_session: Option<GameSessionInfo>,
     pending_session: Option<GameSessionInfo>,
     latest_game_ping_ms: Option<u32>,
+    framerate_panel_base_url: Option<String>,
+    framerate_view: Option<DsFramerateWebView>,
     recording_started: Option<Instant>,
     buffered_game_events: Arc<Mutex<Vec<EventRecord>>>,
     last_report: Option<PathBuf>,
@@ -88,7 +119,17 @@ pub fn run() -> io::Result<()> {
     unsafe {
         FreeConsole();
     }
-    match run_window() {
+    // SAFETY: NetDog's main GUI thread owns all WebView2 COM objects and uses a single-threaded apartment.
+    let com_result = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    if com_result < 0 {
+        return Err(io::Error::from_raw_os_error(com_result));
+    }
+    let result = run_window();
+    // SAFETY: This balances the successful CoInitializeEx call on the same thread after UI teardown.
+    unsafe {
+        CoUninitialize();
+    }
+    match result {
         Ok(()) => Ok(()),
         Err(error) => {
             show_error(null_mut(), &format!("NetDog 无法启动：\n{error}"));
@@ -130,11 +171,11 @@ fn run_window() -> io::Result<()> {
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            640,
-            540,
+            1080,
+            900,
             null_mut(),
             null_mut(),
             instance,
@@ -147,10 +188,20 @@ fn run_window() -> io::Result<()> {
 
     let mut state = Box::new(GuiState {
         hwnd,
+        title_label: null_mut(),
+        subtitle_label: null_mut(),
+        status_group: null_mut(),
         status_label: null_mut(),
+        metrics_group: null_mut(),
         metrics_label: null_mut(),
+        chart_title_label: null_mut(),
+        chart_hint_label: null_mut(),
+        storage_label: null_mut(),
         start_button: null_mut(),
         open_button: null_mut(),
+        delete_button: null_mut(),
+        title_font: null_mut(),
+        section_font: null_mut(),
         base_dir,
         local_app_data,
         game_log_override,
@@ -165,6 +216,8 @@ fn run_window() -> io::Result<()> {
         active_session: None,
         pending_session: None,
         latest_game_ping_ms: None,
+        framerate_panel_base_url: configured_panel_url(),
+        framerate_view: None,
         recording_started: None,
         buffered_game_events: Arc::new(Mutex::new(Vec::new())),
         last_report: None,
@@ -188,6 +241,7 @@ fn run_window() -> io::Result<()> {
     state.set_status("正在等待游戏启动；识别后将自动监听匹配日志……");
     state.refresh_live_metrics();
     state.refresh_controls();
+    state.layout_controls();
 
     // SAFETY: hwnd is valid; no callback means WM_TIMER is delivered to the window procedure.
     if unsafe { SetTimer(hwnd, POLL_TIMER_ID, 1_000, None) } == 0 {
@@ -229,52 +283,43 @@ fn run_window() -> io::Result<()> {
 }
 
 fn create_controls(state: &mut GuiState, instance: HINSTANCE) -> io::Result<()> {
-    create_control(
+    state.title_font = create_ui_font(25, FW_SEMIBOLD as i32)?;
+    state.section_font = create_ui_font(16, FW_SEMIBOLD as i32)?;
+
+    state.title_label = create_control(
         state.hwnd,
         instance,
         "STATIC",
-        "NetDog 自动等待游戏和匹配日志，进入战场后开始记录。",
+        "NetDog 网络质量监控",
         WS_CHILD | WS_VISIBLE,
-        24,
-        22,
-        580,
-        24,
+        0,
+        0,
+        10,
+        10,
         0,
     )?;
-    create_control(
+    state.subtitle_label = create_control(
         state.hwnd,
         instance,
         "STATIC",
-        "无需填写进程名或 DS 地址，也不会读取游戏内存、抓包或上传日志。",
+        "自动识别游戏与战场 DS，在本机持续记录网络质量",
         WS_CHILD | WS_VISIBLE,
-        24,
-        67,
-        580,
-        22,
+        0,
+        0,
+        10,
+        10,
         0,
     )?;
-    create_control(
+    state.status_group = create_control(
         state.hwnd,
         instance,
-        "STATIC",
-        "游戏进程：自动识别有可见窗口的 UE Shipping 客户端，无需填写。",
-        WS_CHILD | WS_VISIBLE,
-        24,
-        103,
-        580,
-        22,
+        "BUTTON",
+        "监控状态",
+        WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
         0,
-    )?;
-    create_control(
-        state.hwnd,
-        instance,
-        "STATIC",
-        "DS：从日志自动提取；使用游戏日志 Ping + Windows ICMP，无需在 DS 部署 NetDog。",
-        WS_CHILD | WS_VISIBLE,
-        24,
-        131,
-        580,
-        22,
+        0,
+        10,
+        10,
         0,
     )?;
     state.status_label = create_control(
@@ -283,10 +328,22 @@ fn create_controls(state: &mut GuiState, instance: HINSTANCE) -> io::Result<()> 
         "STATIC",
         "",
         WS_CHILD | WS_VISIBLE,
-        24,
-        169,
-        580,
-        126,
+        0,
+        0,
+        10,
+        10,
+        0,
+    )?;
+    state.metrics_group = create_control(
+        state.hwnd,
+        instance,
+        "BUTTON",
+        "实时网络指标",
+        WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
+        0,
+        0,
+        10,
+        10,
         0,
     )?;
     state.metrics_label = create_control(
@@ -295,10 +352,10 @@ fn create_controls(state: &mut GuiState, instance: HINSTANCE) -> io::Result<()> 
         "STATIC",
         "",
         WS_CHILD | WS_VISIBLE,
-        24,
-        305,
-        580,
-        52,
+        0,
+        0,
+        10,
+        10,
         0,
     )?;
     state.start_button = create_control(
@@ -307,10 +364,10 @@ fn create_controls(state: &mut GuiState, instance: HINSTANCE) -> io::Result<()> 
         "BUTTON",
         "停止监控",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        24,
-        382,
-        160,
-        34,
+        0,
+        0,
+        148,
+        36,
         START_BUTTON_ID,
     )?;
     state.open_button = create_control(
@@ -319,24 +376,73 @@ fn create_controls(state: &mut GuiState, instance: HINSTANCE) -> io::Result<()> 
         "BUTTON",
         "打开最近报告",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED | BS_PUSHBUTTON as u32,
-        198,
-        382,
+        0,
+        0,
         160,
-        34,
+        36,
         OPEN_BUTTON_ID,
     )?;
-    create_control(
+    state.delete_button = create_control(
+        state.hwnd,
+        instance,
+        "BUTTON",
+        "删除本地监控数据",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+        0,
+        0,
+        184,
+        36,
+        DELETE_BUTTON_ID,
+    )?;
+    state.storage_label = create_control(
         state.hwnd,
         instance,
         "STATIC",
-        &format!("记录保存到：{}", state.base_dir.join("sessions").display()),
+        &format!("本地数据：{}", state.base_dir.join("sessions").display()),
         WS_CHILD | WS_VISIBLE,
-        24,
-        440,
-        580,
-        28,
+        0,
+        0,
+        10,
+        10,
         0,
     )?;
+    state.chart_title_label = create_control(
+        state.hwnd,
+        instance,
+        "STATIC",
+        "DS 帧率曲线",
+        WS_CHILD | WS_VISIBLE,
+        0,
+        0,
+        10,
+        10,
+        0,
+    )?;
+    state.chart_hint_label = create_control(
+        state.hwnd,
+        instance,
+        "STATIC",
+        "最近 15 分钟 · 每 10 秒刷新",
+        WS_CHILD | WS_VISIBLE,
+        0,
+        0,
+        10,
+        10,
+        0,
+    )?;
+    state.framerate_view = Some(DsFramerateWebView::create(
+        state.hwnd, instance, 0, 0, 10, 10,
+    )?);
+
+    set_control_font(state.title_label, state.title_font);
+    for control in [
+        state.status_group,
+        state.metrics_group,
+        state.chart_title_label,
+    ] {
+        set_control_font(control, state.section_font);
+    }
+    state.layout_controls();
     Ok(())
 }
 
@@ -387,6 +493,43 @@ fn create_control(
     Ok(control)
 }
 
+fn create_ui_font(pixel_height: i32, weight: i32) -> io::Result<HFONT> {
+    let face = wide("Segoe UI");
+    // SAFETY: face is NUL-terminated and all remaining values are documented font attributes.
+    let font = unsafe {
+        CreateFontW(
+            -pixel_height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            DEFAULT_PITCH as u32 | FF_DONTCARE as u32,
+            face.as_ptr(),
+        )
+    };
+    if font.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(font)
+}
+
+fn set_control_font(control: HWND, font: HFONT) {
+    if control.is_null() || font.is_null() {
+        return;
+    }
+    // SAFETY: Both handles are live and owned by this UI thread.
+    unsafe {
+        SendMessageW(control, WM_SETFONT, font as usize, 1);
+    }
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -406,6 +549,7 @@ unsafe extern "system" fn window_proc(
                         match control_id {
                             START_BUTTON_ID => state.toggle_monitoring(),
                             OPEN_BUTTON_ID => state.open_report(),
+                            DELETE_BUTTON_ID => state.delete_local_data(),
                             _ => {}
                         }
                     }
@@ -413,6 +557,30 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_TIMER if wparam == POLL_TIMER_ID => {
                     state.poll_processes();
+                    return 0;
+                }
+                WM_CTLCOLORSTATIC => {
+                    let drawing_context = wparam as HDC;
+                    let control = lparam as HWND;
+                    SetBkColor(drawing_context, GetSysColor(COLOR_WINDOW));
+                    let secondary_text = [
+                        state.subtitle_label,
+                        state.storage_label,
+                        state.chart_hint_label,
+                    ]
+                    .contains(&control);
+                    SetTextColor(
+                        drawing_context,
+                        if secondary_text {
+                            0x00666666
+                        } else {
+                            GetSysColor(COLOR_WINDOWTEXT)
+                        },
+                    );
+                    return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+                }
+                WM_SIZE => {
+                    state.layout_controls();
                     return 0;
                 }
                 RECORD_DONE_MESSAGE => {
@@ -544,6 +712,7 @@ impl GuiState {
     fn handle_log_event(&mut self, event: GameLogEvent) {
         match event {
             GameLogEvent::Connected(session) => {
+                self.update_framerate_panel(&session);
                 if self.active_session.as_ref().is_some_and(|active| {
                     active.endpoint == session.endpoint && active.match_id == session.match_id
                 }) {
@@ -572,6 +741,9 @@ impl GuiState {
                     self.set_status("游戏已进入大厅，正在等待下一次匹配……");
                 }
                 self.refresh_live_metrics();
+                if let Some(view) = self.framerate_view.as_ref() {
+                    view.show_waiting();
+                }
             }
             GameLogEvent::Ping { rtt_ms } => {
                 self.latest_game_ping_ms = Some(rtt_ms);
@@ -732,6 +904,43 @@ impl GuiState {
         }
     }
 
+    fn delete_local_data(&mut self) {
+        if self.recording || self.closing {
+            return;
+        }
+        let sessions_dir = self.base_dir.join("sessions");
+        let prompt = format!(
+            concat!(
+                "确定删除全部 NetDog 本地监控数据吗？\n\n",
+                "目录：{}\n\n",
+                "将删除自动生成的 .ndog 会话和 HTML 报告，此操作无法撤销。"
+            ),
+            sessions_dir.display()
+        );
+        if !confirm_warning(self.hwnd, &prompt) {
+            return;
+        }
+
+        match delete_monitoring_data(&sessions_dir) {
+            Ok(summary) => {
+                self.last_report = None;
+                self.refresh_controls();
+                let message = if summary.files_removed == 0 {
+                    "没有找到可删除的本地监控数据。".to_owned()
+                } else {
+                    format!(
+                        "已删除 {} 个本地监控文件，释放 {}。",
+                        summary.files_removed,
+                        format_file_size(summary.bytes_removed)
+                    )
+                };
+                self.set_status(&message);
+                show_information(self.hwnd, &message);
+            }
+            Err(error) => show_error(self.hwnd, &format!("删除本地监控数据失败：\n{error}")),
+        }
+    }
+
     fn close_requested(&mut self) {
         self.monitoring = false;
         if self.recording {
@@ -754,10 +963,15 @@ impl GuiState {
             "开始监控"
         };
         set_window_text(self.start_button, start_text);
+        let has_local_data = monitoring_data_exists(self.base_dir.join("sessions")).unwrap_or(true);
         // SAFETY: All handles refer to controls created for this live window.
         unsafe {
             EnableWindow(self.start_button, (!self.closing) as i32);
             EnableWindow(self.open_button, self.last_report.is_some() as i32);
+            EnableWindow(
+                self.delete_button,
+                (!self.recording && !self.closing && has_local_data) as i32,
+            );
         }
     }
 
@@ -775,6 +989,57 @@ impl GuiState {
         set_window_text(self.metrics_label, &text);
     }
 
+    fn update_framerate_panel(&self, session: &GameSessionInfo) {
+        let Some(view) = self.framerate_view.as_ref() else {
+            return;
+        };
+        if !should_monitor_map(session.map_name.as_deref()) {
+            view.show_camp();
+            return;
+        }
+        let url = panel_url(session.endpoint, self.framerate_panel_base_url.as_deref());
+        if let Err(error) = view.navigate(url) {
+            self.set_status(&format!("DS 帧率图表加载失败，将继续记录网络：{error}"));
+        }
+    }
+
+    fn layout_controls(&self) {
+        let mut client = RECT::default();
+        // SAFETY: hwnd is a live top-level window and client is writable.
+        if unsafe { GetClientRect(self.hwnd, &mut client) } == 0 {
+            return;
+        }
+        let margin = 24;
+        let content_width = (client.right - client.left - margin * 2).max(520);
+        move_control(self.title_label, margin, 18, content_width, 34);
+        move_control(self.subtitle_label, margin, 56, content_width, 24);
+
+        move_control(self.status_group, margin, 92, content_width, 134);
+        move_control(self.status_label, margin + 20, 120, content_width - 40, 90);
+
+        move_control(self.metrics_group, margin, 238, content_width, 84);
+        move_control(self.metrics_label, margin + 20, 266, content_width - 40, 42);
+
+        move_control(self.start_button, margin, 338, 148, 36);
+        move_control(self.open_button, margin + 160, 338, 160, 36);
+        move_control(self.delete_button, margin + 332, 338, 184, 36);
+        move_control(self.storage_label, margin, 386, content_width, 22);
+
+        move_control(self.chart_title_label, margin, 422, 260, 26);
+        move_control(
+            self.chart_hint_label,
+            margin + content_width - 230,
+            424,
+            230,
+            24,
+        );
+        if let Some(view) = self.framerate_view.as_ref() {
+            let chart_top = 454;
+            let chart_height = (client.bottom - client.top - chart_top - margin).max(180);
+            view.set_bounds(margin, chart_top, content_width, chart_height);
+        }
+    }
+
     fn buffer_game_event(&self, kind: &str, details_json: String) {
         if !self.recording {
             return;
@@ -790,6 +1055,46 @@ impl GuiState {
                 details_json,
             });
         }
+    }
+}
+
+impl Drop for GuiState {
+    fn drop(&mut self) {
+        // SAFETY: These fonts were created by this UI thread and the window has finished using them.
+        unsafe {
+            if !self.title_font.is_null() {
+                DeleteObject(self.title_font);
+            }
+            if !self.section_font.is_null() {
+                DeleteObject(self.section_font);
+            }
+        }
+    }
+}
+
+fn move_control(control: HWND, x: i32, y: i32, width: i32, height: i32) {
+    if control.is_null() {
+        return;
+    }
+    // SAFETY: control is a live child window and the coordinates are in its parent's client area.
+    unsafe {
+        MoveWindow(control, x, y, width.max(0), height.max(0), 1);
+    }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= GIB {
+        format!("{:.1} GB", bytes / GIB)
+    } else if bytes >= MIB {
+        format!("{:.1} MB", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{:.1} KB", bytes / KIB)
+    } else {
+        format!("{} B", bytes as u64)
     }
 }
 
@@ -852,6 +1157,34 @@ fn show_error(hwnd: HWND, message: &str) {
     // SAFETY: Both strings are NUL-terminated; a null hwnd is permitted.
     unsafe {
         MessageBoxW(hwnd, message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+fn show_information(hwnd: HWND, message: &str) {
+    let message = wide(message);
+    let title = wide(WINDOW_TITLE);
+    // SAFETY: Both strings are NUL-terminated and hwnd is either null or a live window.
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+fn confirm_warning(hwnd: HWND, message: &str) -> bool {
+    let message = wide(message);
+    let title = wide("删除本地监控数据");
+    // SAFETY: Both strings are NUL-terminated and hwnd is a live owner window.
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
     }
 }
 

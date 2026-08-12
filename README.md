@@ -10,8 +10,9 @@ NetDog 是面向游戏客户端到 Dedicated Server（DS）链路的轻量网络
 - 自动匹配联动：识别游戏后只读跟随 UE 日志，从 `LogLoad: LoadMap:` 提取游戏 DS
 - 战场信息：本机界面显示 DS、玩家 ID、Match ID、Level ID 和地图名，不显示或保存 token
 - 实时链路：录制期间显示当前 ICMP RTT、最近 60 次 ICMP 滚动丢失率和游戏日志 Ping
+- DS 帧率：进入战场后按 DS `IP:端口` 打开最近 15 分钟 Grafana 单面板曲线，每 10 秒刷新；营地地图 `CampMap` 不加载面板
 - 自动会话：进入远端地图开始记录，回到本地地图、切换 DS 或退出游戏时安全结束/切换
-- 本地管理：录制期间可安全停止，完成后可从界面打开最近报告
+- 本地管理：录制期间可安全停止，完成后可打开最近报告；非录制状态下可一键删除本地监控数据
 - 游戏异常：识别 UE 日志中的移动积压/疑似高 Ping 警告并写入报告
 - `serve` / `probe` / `record`：保留给开发和网络实验室的可选 UDP 诊断命令，不是玩家启动流程的依赖
 - `inspect`：快速查看 `.ndog` 会话摘要，支持 JSON
@@ -29,9 +30,13 @@ Windows 客户端直接双击 `netdog.exe`：
 1. NetDog 自动识别拥有可见主窗口的 `*-Win64-Shipping.exe` 游戏进程。
 2. NetDog 只读跟随 `%LOCALAPPDATA%\<游戏名>\Saved\Logs\<游戏名>.log`，等待远端 `LoadMap`。
 3. 匹配进入战场后，从日志提取游戏 DS IP 和游戏端口，并直接对 DS IP 做客户端 ICMP 测量。
-4. 界面显示 DS、玩家 ID、Match ID、Level ID、地图名、当前 ICMP RTT、近 60 次 ICMP 丢失率和游戏日志 Ping；离开战场后自动生成报告并等待下一场。
+4. 界面显示 DS、玩家 ID、Match ID、Level ID、地图名、当前 ICMP RTT、近 60 次 ICMP 丢失率、游戏日志 Ping 和 DS 帧率曲线；离开战场后自动生成报告并等待下一场。
 
 会话和报告保存在 `%LOCALAPPDATA%\NetDog\sessions`。启动器、无窗口壳进程、EOS Overlay 和 Crash Reporter 会被忽略。
+
+“删除本地监控数据”会先请求确认，并且仅删除该目录下由自动监控生成的 `netdog-*.ndog`、`netdog-*.html` 及其 SQLite 临时文件；其他文件和子目录不会被删除。录制期间按钮会自动禁用，防止破坏正在写入的会话。
+
+DS 帧率图表使用 Microsoft Edge WebView2。默认打开不含凭证的 Eagle/Grafana 面板；若测试环境需要临时签名 URL，可在启动 NetDog 前设置 `NETDOG_DS_FRAMERATE_URL`。值应为不含 `var-udp` 的面板 URL，NetDog 会自动追加当前 DS endpoint。不要把短期 token 写入源码、脚本或提交到仓库；正式发布应由受控代理或可轮换的只读身份提供访问。
 
 玩家流程不需要修改 UE、不需要 DS 进程、不需要开放额外 UDP 端口，也不需要管理员权限。若目标屏蔽 ICMP，界面会显示“无响应”，但仍会保留游戏日志 Ping、网络警告和本机网络状态；不会把无样本误报成 0% 丢包。
 
@@ -133,7 +138,7 @@ Windows 发布文件位于 `target/release/netdog.exe`。启动界面、系统�
 - 客户端不要求管理员权限，不创建系统服务
 - 不抓包，不记录游戏 UDP 正文
 - 只解析游戏日志中的 `LoadMap`、`ping value` 和已知网络警告；不保存原始日志、玩家 ID 或 token
-- 不上传数据；`.ndog` 和 HTML 均保存在本地
+- 不上传游戏日志或本地报告；`.ndog` 和 HTML 均保存在本地。启用 DS 帧率图表时，WebView2 会向配置的监控站点发送当前 DS endpoint 作为查询变量
 - 指定 PID 时只读取进程是否存活及其本地 UDP 绑定端点
 
 `.ndog` 会包含测试时间、测量目标 IP、游戏 DS endpoint、ICMP 样本、游戏日志 Ping/网络警告、可选的父进程 PID、本地 UDP 绑定地址以及路由网卡名称/索引/计数。玩家 ID、Match ID、Level ID、地图名和原始日志行只用于本机实时界面，不写入 `.ndog` 或 HTML。对外分享文件前仍请按团队的数据管理要求处理。
@@ -144,6 +149,7 @@ Windows 发布文件位于 `target/release/netdog.exe`。启动界面、系统�
 - Windows UDP 端口表只提供本地绑定端点，不提供指定游戏流的远端、流量、RTT、抖动或真实丢包。
 - `.ndog` 当前不做环形覆盖、大小上限或自动轮转，长时间记录会持续增长。
 - 当前有轻量启动界面和自动 PID 发现，但没有托盘、云上传、自动更新或安装程序。
+- DS 帧率曲线依赖玩家机器可访问监控内网、具备有效的只读身份，并已安装 WebView2 Runtime；图表失败不会中断网络记录。
 - 自动发现面向 UE Windows Shipping 客户端：进程名需以 `-Win64-Shipping.exe` 结尾，并且拥有可见的顶层窗口。
 - 自动 DS 发现依赖 UE 日志包含 `LogLoad: LoadMap: IP:端口/Game/...`；格式变化时需要更新解析器。
 - 日志中的端口是游戏端口；玩家启动流程只使用其中的 IP 做 ICMP，不会向游戏 UDP 端口发送额外数据。
